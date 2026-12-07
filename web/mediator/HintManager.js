@@ -173,8 +173,11 @@ async function _createJitHint({
       return;
     }
 
-    // see if manifest expressed types match request/credential type
-    let match = false;
+    // see if manifest expressed types match request/credential type, or the
+    // handler accepts a protocol that the relying party offers; a request
+    // made with `interact()` has a protocol and no type
+    let match = Array.isArray(handlerInfo.acceptedProtocols) &&
+      _hasMatchingProtocol(rpProtocols, handlerInfo.acceptedProtocols);
     for(const t of rpTypes) {
       if(enabledTypes.includes(t)) {
         match = true;
