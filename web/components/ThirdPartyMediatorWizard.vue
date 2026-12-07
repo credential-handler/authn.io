@@ -1,6 +1,6 @@
 <template>
   <MediatorWizard
-    v-if="show"
+    v-if="show && !oneClickPending"
     :can-web-share="canWebShare"
     :credential-request-origin="credentialRequestOrigin"
     :credential-request-origin-manifest="credentialRequestOriginManifest"
@@ -71,6 +71,9 @@ export default {
     const requestType = ref('');
     const selectedHint = ref(null);
     const show = ref(true);
+    // one-click: no sheet (with its Next button) while the adopted window
+    // does the work; the sheet shows only when no window can be adopted
+    const oneClickPending = ref(false);
 
     const showHintChooser = computed(() =>
       hasStorageAccess.value && requestType.value !== 'permissionRequest');
@@ -167,6 +170,7 @@ export default {
       try {
         await mediator.initialize({
           show: ({requestType: _requestType}) => {
+            oneClickPending.value = mediator.expectsHandoff;
             show.value = true;
             loading.value = true;
             requestType.value = _requestType;
@@ -196,6 +200,18 @@ export default {
             credentialRequestOriginManifest.value =
               await mediator.credentialRequestOriginManifestPromise;
             loading.value = false;
+
+            // one-click: if the relying party opened a handoff window with its
+            // click, adopt it and open the wallet chooser now, with no second
+            // click. Self-guards (no-op when the first party dialog is not used
+            // or already open); on no handoff it falls back to the button.
+            mediator.tryOneClick({openFirstPartyDialog, timeout: 10000})
+              .catch(() => false)
+              .then(adopted => {
+                if(!adopted) {
+                  oneClickPending.value = false;
+                }
+              });
           },
           showHandlerWindow: ({webAppWindow}) =>
             _showHandlerWindow({webAppWindow, mediator})
@@ -209,6 +225,7 @@ export default {
       // data
       canWebShare, credentialRequestOrigin, credentialRequestOriginManifest,
       firstPartyDialogOpen, hasStorageAccess, hints, interactionUrl, loading,
+      oneClickPending,
       rememberChoice, requestType, selectedHint, show, showHintChooser,
       walletAppUrl, walletWebUrl,
       // methods

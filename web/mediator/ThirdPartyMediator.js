@@ -20,6 +20,9 @@ import {
   DEFAULT_HINT_CHOOSER_POPUP_WIDTH
 } from './constants.js';
 
+// handoff windows kept while their request has not arrived
+const MAX_PENDING_HANDOFFS = 4;
+
 export class ThirdPartyMediator extends BaseMediator {
   constructor() {
     super();
@@ -31,12 +34,152 @@ export class ThirdPartyMediator extends BaseMediator {
     this.resolvePermissionRequest = null;
     this.showHandlerWindow = null;
 
+    // one-click handoff state: the relying party's click opens a handoff
+    // window on this mediator origin; that window posts us a random name we can
+    // use to adopt it (re-open it by name) and turn it into the first party
+    // dialog without a second user click
+    // nonce of the handoff window that belongs to the current request; it
+    // comes with the request
+    this._requestHandoffNonce = null;
+    // `{name, nonce, source}`: the current request's handoff window, once it
+    // has reported in
+    this._handoff = null;
+    this._handoffWaiter = null;
+    // handoff windows that reported in before their request arrived
+    this._pendingHandoffs = new Map();
+    this._adoptedHandoff = null;
+    this._oneClickTried = false;
+    this.adoptionFailed = false;
+    this._listenForHandoff();
+
     // this mediator instance is in a 3p context, communicating directly
     // with the origin making a credential-related request
     const {origin} = new URL(document.referrer);
     this.credentialRequestOrigin = origin;
+    // tell the relying party's polyfill whether to open a handoff window
+    // with its click: only when this mediator has to use a first party window
+    window.parent.postMessage(
+      {type: 'chapi-handoff', available: !this.hasStorageAccess}, origin);
     // start loading web app manifest immediately
     this.credentialRequestOriginManifestPromise = getWebAppManifest({origin});
+  }
+
+  // listen for the one-click handoff message from a window opened by the
+  // relying party. The window is served by this same mediator origin, so a
+  // valid message has `origin === window.location.origin`; the window must have
+  // been opened by our own parent (the relying party page that embeds this
+  // iframe), so its `opener` must be `window.parent`.
+  _listenForHandoff() {
+    window.addEventListener('message', event => {
+      const {data} = event;
+      if(!data || event.origin !== window.location.origin ||
+        data.type !== 'handoff' || !_isHandoffValue(data.name) ||
+        !_isHandoffValue(data.nonce)) {
+        return;
+      }
+      let openerIsParent;
+      try {
+        openerIsParent = event.source.opener === window.parent;
+      } catch {
+        openerIsParent = false;
+      }
+      if(!openerIsParent) {
+        return;
+      }
+      const handoff = {
+        name: data.name, nonce: data.nonce, source: event.source
+      };
+      if(data.nonce === this._requestHandoffNonce) {
+        this._claimHandoff(handoff);
+        return;
+      }
+      // no current request names this window: its request may be on its way,
+      // or it may belong to another mediator frame on the page. Keep it, with
+      // no answer; the window posts again, and closes itself when no mediator
+      // answers.
+      this._pendingHandoffs.delete(handoff.nonce);
+      this._pendingHandoffs.set(handoff.nonce, handoff);
+      if(this._pendingHandoffs.size > MAX_PENDING_HANDOFFS) {
+        // a `Map` iterates in insertion order: the first key is the oldest
+        this._pendingHandoffs.delete(
+          this._pendingHandoffs.keys().next().value);
+      }
+    });
+  }
+
+  // take the handoff window for the current request and tell the window so
+  _claimHandoff(handoff) {
+    handoff.source.postMessage(
+      {type: 'handoff-ack', nonce: handoff.nonce}, window.location.origin);
+    this._handoff = handoff;
+    this._handoffWaiter?.(handoff);
+  }
+
+  // resolve with the handoff window of the current request if it has reported
+  // in (or does within `timeout` ms), otherwise resolve with `null` so the
+  // caller falls back to the two-click flow
+  async _waitForHandoff({timeout = 1000} = {}) {
+    if(this._handoff) {
+      return this._handoff;
+    }
+    return new Promise(resolve => {
+      const timer = setTimeout(() => {
+        this._handoffWaiter = null;
+        resolve(null);
+      }, timeout);
+      this._handoffWaiter = handoff => {
+        clearTimeout(timer);
+        this._handoffWaiter = null;
+        resolve(handoff);
+      };
+    });
+  }
+
+  // `true` while the current request has a handoff window to wait for
+  get expectsHandoff() {
+    return !this.hasStorageAccess && !!this._requestHandoffNonce &&
+      !this._oneClickTried;
+  }
+
+  // attempt the one-click path: wait briefly for a handoff window and, if one
+  // arrives, open the first party dialog by adopting it (no second click).
+  // Returns `true` if the one-click path was taken; `false` if it fell back,
+  // in which case the UI keeps showing its "open wallet chooser" affordance.
+  async tryOneClick({openFirstPartyDialog, timeout = 1000} = {}) {
+    // one-click only applies when the relying party opened a handoff window
+    // for this request, and only once per request; never pre-empt a dialog
+    // that is already open
+    if(this._oneClickTried || this.hasStorageAccess || this.firstPartyDialog ||
+      !this._requestHandoffNonce) {
+      return false;
+    }
+    this._oneClickTried = true;
+    const handoff = await this._waitForHandoff({timeout});
+    if(!handoff || this.firstPartyDialog) {
+      // the two-click flow takes over: stop expecting the window, so one
+      // that reports in late gets no answer and closes itself
+      this._requestHandoffNonce = null;
+      this._handoff = null;
+      try {
+        handoff?.source.close();
+      } catch {
+        // ignore; the window is gone
+      }
+      return false;
+    }
+    this._handoff = null;
+    this._adoptedHandoff = handoff;
+    try {
+      await openFirstPartyDialog();
+    } catch(e) {
+      if(this.adoptionFailed) {
+        // the window could not be adopted; the caller shows the two-click UI
+        this.adoptionFailed = false;
+        return false;
+      }
+      throw e;
+    }
+    return true;
   }
 
   async initialize({show, hide, ready, showHandlerWindow} = {}) {
@@ -140,6 +283,9 @@ export class ThirdPartyMediator extends BaseMediator {
         ({status} = result);
       }
     } catch(e) {
+      if(this.adoptionFailed) {
+        throw e;
+      }
       console.error('Error while setting permission', e);
       status = {state: 'denied'};
     }
@@ -179,7 +325,10 @@ export class ThirdPartyMediator extends BaseMediator {
       });
       const {choice, response} = result;
       return {choice, response};
-    } catch {
+    } catch(e) {
+      if(this.adoptionFailed) {
+        throw e;
+      }
       return {choice: null};
     }
   }
@@ -262,9 +411,43 @@ export class ThirdPartyMediator extends BaseMediator {
   async _handleEventInFirstPartyDialog({
     url, bounds, event, opened, closed, autoClose = false
   } = {}) {
+    // one-click: if a handoff window was adopted for this request, re-open it
+    // by name to take it over. Re-opening an existing named window needs no
+    // user activation, navigates it to `url`, and makes this iframe its opener;
+    // the window is then threaded into the same dialog machinery the two-click
+    // flow uses. With no adopted window, `handle` is undefined and the dialog
+    // opens a fresh popup as before (which relies on the click that triggered
+    // this path).
+    let handle;
+    if(this._adoptedHandoff) {
+      const {name, source} = this._adoptedHandoff;
+      this._adoptedHandoff = null;
+      try {
+        handle = window.open(url, name) || undefined;
+      } catch {
+        handle = undefined;
+      }
+      // the named window must be the window that sent the handoff message.
+      // When it is not (the browser found no window with that name, or blocked
+      // the open), do not go on with some other window: close both and let
+      // the caller show the two-click UI.
+      if(handle !== source) {
+        for(const w of [handle, source]) {
+          try {
+            w?.close();
+          } catch {
+            // ignore; the window is gone
+          }
+        }
+        this.adoptionFailed = true;
+        throw new Error('The handoff window could not be adopted.');
+      }
+    }
+
     // create WebAppContext to run WebApp and connect to windowClient
     const appContext = new WebAppContext();
     const windowReady = appContext.createWindow(url, {
+      handle,
       popup: true,
       // loading should be quick to same mediator site
       timeout: 30000,
@@ -284,10 +467,22 @@ export class ThirdPartyMediator extends BaseMediator {
       // an option to pass to `addEventListener`
       dialog.removeEventListener('close', abort);
       aborted = true;
-      windowReady.then(injector => injector.client.close());
+      windowReady.then(injector => injector.client.close()).catch(() => {});
       await closed();
     };
     dialog.addEventListener('close', abort);
+    // the dialog polls for a closed window only when it opens the window
+    // itself; an adopted window must be watched here
+    if(handle) {
+      const intervalId = setInterval(() => {
+        if(aborted) {
+          clearInterval(intervalId);
+        } else if(handle.closed) {
+          clearInterval(intervalId);
+          dialog.close();
+        }
+      }, 250);
+    }
 
     // create proxy interface for making calls in WebApp
     const injector = await windowReady;
@@ -440,7 +635,9 @@ async function _getCredentialHandlerInjector({appContext, credentialHandler}) {
 
 async function _handleCredentialRequest(requestType, operationState) {
   const {
-    input: {credential = null, credentialRequestOptions = null}
+    input: {
+      credential = null, credentialRequestOptions = null, handoffNonce = null
+    }
   } = operationState;
   this.credential = credential;
   this.credentialRequestOptions = credentialRequestOptions;
@@ -449,12 +646,40 @@ async function _handleCredentialRequest(requestType, operationState) {
   });
 
   this.startNewRequest();
+  // one-click state is per request; without this reset a second request from
+  // the same page falls back to the Next button
+  this._oneClickTried = false;
+  this.adoptionFailed = false;
+  this._handoff = null;
+  this._adoptedHandoff = null;
+  // the request names the handoff window that the relying party opened for
+  // it, if any
+  this._requestHandoffNonce =
+    _isHandoffValue(handoffNonce) ? handoffNonce : null;
+  const pending = this._pendingHandoffs.get(this._requestHandoffNonce);
+  if(pending) {
+    this._pendingHandoffs.delete(pending.nonce);
+    this._claimHandoff(pending);
+  }
 
-  // show custom UI
-  await this.show({requestType});
+  try {
+    // show custom UI
+    await this.show({requestType});
 
-  await this._startCredentialFlow();
-  return promise;
+    await this._startCredentialFlow();
+    return await promise;
+  } finally {
+    // a handoff window serves one request
+    this._requestHandoffNonce = null;
+    this._handoff = null;
+    this._adoptedHandoff = null;
+    this._handoffWaiter?.(null);
+  }
+}
+
+// a handoff window name or nonce: a short, non-empty string
+function _isHandoffValue(value) {
+  return typeof value === 'string' && value.length > 0 && value.length <= 64;
 }
 
 function _updateHandlerWindow({webAppWindow}) {

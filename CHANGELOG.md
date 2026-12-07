@@ -1,5 +1,14 @@
 # authn.io ChangeLog
 
+## 7.9.0 - 2026-12-dd
+
+### Added
+- One-click `interact()` requests. When the mediator must use a first party
+  window, it tells the polyfill, and the polyfill opens a handoff window with
+  the user's click. The mediator opens the wallet chooser in that window, so
+  the user does not click "Next". With no handoff window the "Next" step
+  shows as before. `get()` and `store()` requests are unchanged.
+
 ## 7.8.5 - 2026-11-03
 
 ### Fixed

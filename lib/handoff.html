@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Credential Mediator</title>
+</head>
+<body>
+<p id="status">Opening the wallet chooser…</p>
+<script>
+/*!
+ * New BSD License (3-clause)
+ * Copyright (c) 2026 Digital Bazaar, Inc.
+ */
+// One-click handoff window. The relying party opens this page with the
+// user's click. The page gives its window a random name and posts that name,
+// with the nonce of its request, to the mediator frame in its opener. The
+// mediator opens the first party dialog in this window by that name, which
+// needs no second click.
+(function() {
+  const status = document.getElementById('status');
+  if(!window.opener) {
+    status.textContent = 'This window is not connected to the page that ' +
+      'opened it. Close it and use the button on the page.';
+    return;
+  }
+  const name = crypto.randomUUID();
+  window.name = name;
+  // the opener put the nonce of this request in the URL fragment; the
+  // mediator adopts this window only for the request that has the same nonce
+  const nonce = window.location.hash.slice(1);
+  let timer;
+  addEventListener('message', event => {
+    if(event.origin === window.location.origin &&
+      event.data?.type === 'handoff-ack' && event.data.nonce === nonce) {
+      clearInterval(timer);
+    }
+  });
+  // the mediator frame may not be listening yet: post until it answers, and
+  // close this window when no mediator claims it
+  let tries = 0;
+  const post = () => {
+    try {
+      const {frames} = window.opener;
+      for(let i = 0; i < frames.length; ++i) {
+        frames[i].postMessage(
+          {type: 'handoff', name, nonce}, window.location.origin);
+      }
+    } catch {
+      // ignore; the opener is gone or not reachable
+    }
+    if(++tries > 40) {
+      clearInterval(timer);
+      window.close();
+    }
+  };
+  post();
+  timer = setInterval(post, 250);
+})();
+</script>
+</body>
+</html>
