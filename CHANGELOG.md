@@ -1,5 +1,12 @@
 # authn.io ChangeLog
 
+## 7.8.6 - 2026-12-dd
+
+### Fixed
+- Recommend a wallet for a request that has protocols and no credential
+  type, such as one made with `interact()`, when the wallet's manifest has a
+  matching entry in `acceptedProtocols`.
+
 ## 7.8.5 - 2026-11-03
 
 ### Fixed
