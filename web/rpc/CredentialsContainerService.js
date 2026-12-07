@@ -43,14 +43,23 @@ export class CredentialsContainerService {
     this._operationState = null;
   }
 
-  async get(credentialRequestOptions) {
+  // `handoff.handoffNonce` names the window that the relying party opened
+  // for this request, if any; only an `interact()` request may have one
+  async get(credentialRequestOptions, handoff) {
     // TODO: run validation here to ensure proper implementation of the
     //   client side of the polyfill; the client side code should have
     //   already done proper validation for the end user -- so in theory, this
     //   validation would only ever fail during client polyfill development
     // TODO: validate credentialRequestOptions
     return this._execute(
-      this._get, {operationName: 'request', input: {credentialRequestOptions}});
+      this._get, {
+        operationName: 'request',
+        input: {
+          credentialRequestOptions,
+          handoffNonce: _isInteractRequest(credentialRequestOptions) ?
+            handoff?.handoffNonce : undefined
+        }
+      });
   }
 
   async store(credential) {
@@ -199,4 +208,10 @@ async function _handleCredentialOperation({
 async function _abort() {
   // TODO: this function is only called when `get` is not implemented
   throw new Error('Not implemented.');
+}
+
+// an `interact()` request has an interaction URL and nothing else to present
+function _isInteractRequest(credentialRequestOptions) {
+  const protocols = credentialRequestOptions?.web?.protocols || {};
+  return typeof (protocols.interact ?? protocols.interaction) === 'string';
 }
